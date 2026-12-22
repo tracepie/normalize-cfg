@@ -25,6 +25,9 @@ pub enum BuildError {
     /// No function body was found at the specified byte range.
     #[error("no function body found at byte range {0}..{1}")]
     NoBody(usize, usize),
+    /// Only returned by the opt-in nested builder.
+    #[error("control-flow nesting exceeds the supported depth")]
+    NestingLimit,
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +184,7 @@ fn parse_capture_name(name: &str) -> Option<CaptureKind> {
 
 #[derive(Debug)]
 struct ClassifiedNode {
+    children: Vec<ClassifiedNode>,
     kind: CaptureKind,
     byte_range: Range<usize>,
     start_line: u32,
@@ -231,6 +235,30 @@ pub fn build(
     source: &[u8],
     function_id: FunctionId,
     body_range: Range<usize>,
+) -> Result<Cfg, BuildError> {
+    build_impl(tree, query_source, source, function_id, body_range, false)
+}
+
+/// Like [`build`], but retain control transfers inside explicitly captured
+/// branch arms and loop bodies. Queries must select a single execution scope.
+/// Match arms, exceptions and nested function boundaries are not inferred.
+pub fn build_nested(
+    tree: &tree_sitter::Tree,
+    query_source: &str,
+    source: &[u8],
+    function_id: FunctionId,
+    body_range: Range<usize>,
+) -> Result<Cfg, BuildError> {
+    build_impl(tree, query_source, source, function_id, body_range, true)
+}
+
+fn build_impl(
+    tree: &tree_sitter::Tree,
+    query_source: &str,
+    source: &[u8],
+    function_id: FunctionId,
+    body_range: Range<usize>,
+    nested: bool,
 ) -> Result<Cfg, BuildError> {
     let language = tree.language();
     let query = tree_sitter::Query::new(&language, query_source)
@@ -314,6 +342,7 @@ pub fn build(
         let end_line = mat.primary_end_row as u32 + 1;
 
         let mut cn = ClassifiedNode {
+            children: Vec::new(),
             kind,
             byte_range: start..end,
             start_line,
@@ -373,9 +402,16 @@ pub fn build(
     structural_nodes.sort_by_key(|n| n.byte_range.start);
     structural_nodes.dedup_by_key(|n| n.byte_range.start);
 
-    // Filter out nested structural nodes — keep only top-level ones within the body.
-    // A node is top-level if no other structural node's range fully contains it.
-    let top_level = filter_top_level(structural_nodes);
+    // Keep the original flat builder unchanged unless nested captures are requested.
+    let top_level = if nested {
+        group_nodes(
+            &mut structural_nodes.into_iter().peekable(),
+            body_range.end,
+            0,
+        )?
+    } else {
+        filter_top_level(structural_nodes)
+    };
 
     // --- Second pass: collect def/use sites ---
     // Raw (byte_offset, name, line, is_def) tuples, collected before building blocks.
@@ -627,6 +663,36 @@ pub fn build(
     })
 }
 
+// Tree nodes are disjoint or nested. Consume the start-sorted captures once,
+// so each transfer belongs to exactly one innermost structural parent.
+fn group_nodes(
+    nodes: &mut std::iter::Peekable<std::vec::IntoIter<ClassifiedNode>>,
+    end: usize,
+    depth: usize,
+) -> Result<Vec<ClassifiedNode>, BuildError> {
+    let mut group = Vec::new();
+    while let Some(mut node) = nodes.next_if(|n| n.byte_range.end <= end) {
+        if depth >= 32 {
+            return Err(BuildError::NestingLimit);
+        }
+        node.children = group_nodes(nodes, node.byte_range.end, depth + 1)?;
+        group.push(node);
+    }
+    Ok(group)
+}
+
+impl ClassifiedNode {
+    fn children_in(&self, range: Option<&Range<usize>>) -> &[ClassifiedNode] {
+        let Some(range) = range else { return &[] };
+        let start = self
+            .children
+            .partition_point(|n| n.byte_range.start < range.start);
+        let candidates = &self.children[start..];
+        let count = candidates.partition_point(|n| n.byte_range.end <= range.end);
+        &candidates[..count]
+    }
+}
+
 /// Filter to top-level nodes: remove any node that is fully contained within another.
 fn filter_top_level(nodes: Vec<ClassifiedNode>) -> Vec<ClassifiedNode> {
     let mut result: Vec<ClassifiedNode> = Vec::new();
@@ -699,12 +765,12 @@ fn build_sequence(
 
         match &node.kind {
             CaptureKind::Branch => {
-                let r = build_branch(b, node, current, body_range, source, exit);
+                let r = build_branch(b, node, current, source, exit);
                 current = r.tail;
                 terminated = r.terminated;
             }
             CaptureKind::Loop => {
-                let r = build_loop(b, node, current, body_range, source, exit);
+                let r = build_loop(b, node, current, source, exit);
                 current = r.tail;
                 terminated = r.terminated;
             }
@@ -815,7 +881,6 @@ fn build_branch(
     b: &mut Builder,
     node: &ClassifiedNode,
     pred: BlockId,
-    body_range: &Range<usize>,
     source: &[u8],
     exit: BlockId,
 ) -> SequenceResult {
@@ -841,8 +906,8 @@ fn build_branch(
     b.add_edge(branch_block, then_block, EdgeKind::ConditionalTrue);
 
     // Recurse into then arm.
-    let then_top_level = extract_top_level_in_range(b, node, &then_range, body_range);
-    let then_seq = build_sequence(b, &then_top_level, then_block, &then_range, source, exit);
+    let then_top_level = node.children_in(node.branch_then.as_ref());
+    let then_seq = build_sequence(b, then_top_level, then_block, &then_range, source, exit);
 
     // Else arm (optional).
     let join = b.alloc_block(BlockKind::Statement, 0..0, node.end_line);
@@ -852,8 +917,8 @@ fn build_branch(
         let else_block = b.alloc_block(BlockKind::Statement, 0..0, else_line);
         b.add_edge(branch_block, else_block, EdgeKind::ConditionalFalse);
 
-        let else_top_level = extract_top_level_in_range(b, node, else_range, body_range);
-        let else_seq = build_sequence(b, &else_top_level, else_block, else_range, source, exit);
+        let else_top_level = node.children_in(Some(else_range));
+        let else_seq = build_sequence(b, else_top_level, else_block, else_range, source, exit);
 
         if !then_seq.terminated {
             b.add_edge(then_seq.tail, join, EdgeKind::Fallthrough);
@@ -883,7 +948,6 @@ fn build_loop(
     b: &mut Builder,
     node: &ClassifiedNode,
     pred: BlockId,
-    body_range: &Range<usize>,
     source: &[u8],
     exit: BlockId,
 ) -> SequenceResult {
@@ -916,8 +980,8 @@ fn build_loop(
         b.add_edge(loop_head, loop_body, EdgeKind::Fallthrough);
     }
 
-    let body_top_level = extract_top_level_in_range(b, node, &body_sub_range, body_range);
-    let body_seq = build_sequence(b, &body_top_level, loop_body, &body_sub_range, source, exit);
+    let body_top_level = node.children_in(node.loop_body.as_ref());
+    let body_seq = build_sequence(b, body_top_level, loop_body, &body_sub_range, source, exit);
 
     if !body_seq.terminated {
         b.add_edge(body_seq.tail, loop_head, EdgeKind::BackEdge);
@@ -1075,23 +1139,13 @@ fn build_try(
     }
 }
 
-/// Extract top-level structural nodes that fall within `range` from a node's nested captures.
-/// Since we only have a flat list of top-level nodes (from the outer builder), this function
-/// returns an empty slice — recursive sub-nodes are handled by the query capturing them at the
-/// outer level. In this simple model, nested constructs within arms/branches appear as
-/// top-level nodes in the outer structural list already filtered to the sub-range.
+/// Try bodies remain opaque: routing exits through handlers requires separate semantics.
 fn extract_top_level_in_range(
     _b: &Builder,
     _parent: &ClassifiedNode,
     _range: &Range<usize>,
     _body_range: &Range<usize>,
 ) -> Vec<ClassifiedNode> {
-    // Nodes nested within branches/loops/arms are NOT in our flat top-level list
-    // (they were filtered out as non-top-level by filter_top_level). The recursive
-    // build_sequence calls here receive an empty node list, which means nested control
-    // flow within arms is represented as a single Statement block covering the arm body.
-    // Full recursive CFG support requires re-running the query within each sub-range,
-    // which is deferred to a follow-up — the outer query already handles flat structures.
     Vec::new()
 }
 
